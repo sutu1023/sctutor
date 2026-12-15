@@ -55,29 +55,51 @@ class Policy:
                       (version, json.dumps(body.model_dump(), ensure_ascii=False)))
         return self.get()
 
-    def assess(self, text="", concept_ids=(), page_ids=()):
-        """Conservatively constrain all selected evidence, not just model labels."""
-        p = self.get()
+    @staticmethod
+    def assess_preloaded(p, approved_concepts, pages_map, text="", concept_ids=(), page_ids=()):
+        """Evaluate policy using preloaded policy, approved concepts and page texts."""
         pages = set(page_ids)
         ids = set(concept_ids)
         texts = [text]
         restricted = False
-        for row in self.store.query("SELECT * FROM concepts WHERE status='approved'"):
-            source = set(json.loads(row["pages"]))
+        for row in approved_concepts:
+            source = row["pages_set"]
             if row["id"] in ids or source & pages:
                 ids.add(row["id"])
                 restricted |= bool(row["restricted"])
                 texts.append(row["name"])
         for pid in pages:
-            rows = self.store.query("SELECT p.text,p.notes,a.caption FROM pages p LEFT JOIN page_assets a ON a.page_id=p.id WHERE p.id=?", (pid,))
-            for row in rows:
-                texts.extend(v for v in row.values() if v)
+            page_text = pages_map.get(pid)
+            if page_text:
+                texts.append(page_text)
+        # Blocking is a safety boundary: keep conservative substring matching so that
+        # e.g. "class" still blocks "classes". Word boundaries apply only to alias expansion.
         haystack = "\n".join(texts).casefold()
         blocked = bool(ids & set(p["blocked_concepts"])) or any(
             word.casefold() in haystack for word in p["blocked_keywords"])
-        cap = min(p['max_level'], 5 if p['allow_full_answer'] else 4)
+        cap = min(p["max_level"], 5 if p["allow_full_answer"] else 4)
         return {"blocked": blocked, "restricted": restricted, "max_level": min(cap, p["homework_level"])
                 if restricted else cap, "version": p["version"]}
+
+    def assess(self, text="", concept_ids=(), page_ids=()):
+        """Conservatively constrain all selected evidence, not just model labels."""
+        p = self.get()
+        pages = list(dict.fromkeys(page_ids))
+        approved_concepts = [
+            {**row, "pages_set": set(json.loads(row["pages"]))}
+            for row in self.store.query("SELECT * FROM concepts WHERE status='approved'")
+        ]
+        pages_map = {}
+        if pages:
+            placeholders = ",".join("?" for _ in pages)
+            rows = self.store.query(
+                f"SELECT p.id,p.text,p.notes,a.caption FROM pages p "
+                f"LEFT JOIN page_assets a ON a.page_id=p.id WHERE p.id IN ({placeholders})",
+                tuple(pages),
+            )
+            for row in rows:
+                pages_map[row["id"]] = "\n".join(v for k, v in row.items() if k != "id" and v)
+        return self.assess_preloaded(p, approved_concepts, pages_map, text, concept_ids, pages)
 
     def turn_state(self, turn):
         rows = self.store.query("SELECT * FROM turn_context WHERE turn_id=?", (turn["id"],))

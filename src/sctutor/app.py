@@ -88,6 +88,8 @@ def create_app(settings=None, store=None, models=None, retriever=None):
             pipeline.task.cancel()
             with suppress(asyncio.CancelledError):
                 await pipeline.task
+        if hasattr(models, "close"):
+            await models.close()
 
     app = FastAPI(title="SC-Tutor", lifespan=lifespan)
     app.state.store = store

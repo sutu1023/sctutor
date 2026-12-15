@@ -132,9 +132,67 @@ def prefer_body(pages):
     return [{k: v for k, v in page.items() if k != "page_text"} for page in clusters[:5]]
 
 
+DEFAULT_QUERY_PREFIX = "Instruct: Given a course question, retrieve relevant lecture slides.\nQuery: "
+
+
 class Retriever:
-    def __init__(self, store, models):
+    def __init__(self, store, models, query_prefix=None):
         self.store, self.models = store, models
+        self.query_prefix = query_prefix
+        self._cache = {}
+
+    def _resolve_prefix(self):
+        if self.query_prefix is not None:
+            return self.query_prefix
+        settings = getattr(self.models, "settings", None)
+        configured = getattr(settings, "embedding_query_prefix", None)
+        return DEFAULT_QUERY_PREFIX if configured is None else configured
+
+    def _load_index(self, doc):
+        docs = self.store.query(
+            "SELECT id,hash,embedding_key FROM documents WHERE (? IS NULL OR id=?) ORDER BY id",
+            (doc, doc),
+        )
+        if not docs:
+            raise UserError("课件索引为空，请先运行 sctutor ingest。")
+        if any(d["embedding_key"] != self.models.embedding_key for d in docs):
+            raise UserError("嵌入模型或接口已变更，请重新入库全部课件。")
+        stats = self.store.query(
+            "SELECT count(*) n, COALESCE(MAX(c.rowid), 0) max_id, COALESCE(SUM(length(c.text)), 0) text_len "
+            "FROM chunks c JOIN pages p ON p.id=c.page_id "
+            "WHERE (? IS NULL OR p.doc_id=?)",
+            (doc, doc),
+        )[0]
+        if not stats["n"]:
+            raise UserError("课件索引为空，请先运行 sctutor ingest。")
+        signature = (
+            tuple((d["id"], d["hash"], d["embedding_key"]) for d in docs),
+            stats["n"],
+            stats["max_id"],
+            stats["text_len"],
+        )
+        cached = self._cache.get(doc)
+        if cached and cached[0] == signature:
+            return cached[1], cached[2], cached[3]
+        rows = self.store.query(
+            "SELECT c.text,c.vector,c.id chunk_id,p.id,p.page,p.title,p.text page_text,d.path file,d.embedding_key "
+            "FROM chunks c JOIN pages p ON p.id=c.page_id JOIN documents d ON d.id=p.doc_id "
+            "WHERE (? IS NULL OR d.id=?) ORDER BY c.rowid",
+            (doc, doc),
+        )
+        if not rows:
+            raise UserError("课件索引为空，请先运行 sctutor ingest。")
+        matrix = np.array([json.loads(r["vector"]) for r in rows], dtype=float)
+        if matrix.ndim != 2:
+            raise UserError("查询与索引向量维度不符，请重建索引。")
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        norms = np.where(norms == 0, 1.0, norms)
+        norm_matrix = matrix / norms
+        tokens = [tokenize(r["text"]) or ["__empty__"] for r in rows]
+        bm25 = BM25Okapi(tokens)
+        meta = [{k: r[k] for k in ("id", "file", "page", "title", "page_text", "text")} for r in rows]
+        self._cache[doc] = (signature, meta, norm_matrix, bm25)
+        return meta, norm_matrix, bm25
 
     async def search(self, query, tid=None):
         if not query.strip():
@@ -142,24 +200,16 @@ class Retriever:
         query = Knowledge(self.store).expand(query)
         options = self.store.query('SELECT selected_doc FROM turn_options WHERE turn_id=?', (tid,)) if tid else []
         doc = options[0]['selected_doc'] if options else None
-        rows = self.store.query(
-            "SELECT c.text,c.vector,c.id chunk_id,p.id,p.page,p.title,p.text page_text,d.path file,d.embedding_key "
-            "FROM chunks c JOIN pages p ON p.id=c.page_id JOIN documents d ON d.id=p.doc_id "
-            "WHERE (? IS NULL OR d.id=?) ORDER BY c.rowid", (doc, doc))
-        if not rows:
-            raise UserError("课件索引为空，请先运行 sctutor ingest。")
-        if any(r["embedding_key"] != self.models.embedding_key for r in rows):
-            raise UserError("嵌入模型或接口已变更，请重新入库全部课件。")
-        query_vector = (await self.models.embed([
-            "Instruct: Given a course question, retrieve relevant lecture slides.\nQuery: " + query
-        ], tid))[0]
-        matrix = np.array([json.loads(r["vector"]) for r in rows], dtype=float)
+        rows, norm_matrix, bm25_index = self._load_index(doc)
+        query_vector = (await self.models.embed([self._resolve_prefix() + query], tid))[0]
         vector = np.array(query_vector, dtype=float)
-        if matrix.ndim != 2 or matrix.shape[1] != vector.shape[0]:
+        if norm_matrix.shape[1] != vector.shape[0]:
             raise UserError("查询与索引向量维度不符，请重建索引。")
-        cosine = matrix @ vector / (np.linalg.norm(matrix, axis=1) * np.linalg.norm(vector))
-        tokens = [tokenize(r["text"]) or ["__empty__"] for r in rows]
-        bm25 = BM25Okapi(tokens).get_scores(tokenize(query))
+        v_norm = float(np.linalg.norm(vector))
+        if v_norm == 0:
+            raise UserError("嵌入服务返回了不兼容的向量格式。")
+        cosine = norm_matrix @ (vector / v_norm)
+        bm25 = bm25_index.get_scores(tokenize(query))
         scores = reciprocal_rank_fusion((bm25, cosine))
         pages = {}
         for i in sorted(scores, key=lambda i: (-scores[i], i)):

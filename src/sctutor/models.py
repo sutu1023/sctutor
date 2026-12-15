@@ -2,13 +2,25 @@ import asyncio
 import base64
 import json
 import math
+import re
 import time
+from contextlib import suppress
 from uuid import uuid4
 
 import httpx
 
 from .config import Settings, UserError
 from .providers import provider_for, session_headers
+
+DETERMINISTIC_PURPOSES = frozenset({
+    "check",
+    "classify",
+    "relevance",
+    "quiz-grade",
+    "quiz-hint-check",
+    "auto-review",
+})
+FENCE_RE = re.compile(r"```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```", re.IGNORECASE)
 
 
 class Models:
@@ -17,6 +29,29 @@ class Models:
         self.transport = transport
         # Stable for utility calls (smoke); real tutoring requests use the persisted conversation.
         self.utility_session_id = uuid4().hex
+        self._client = None
+        self._client_loop = None
+
+    async def _get_client(self):
+        loop = asyncio.get_running_loop()
+        if self._client is not None and self._client_loop is not loop:
+            stale, self._client = self._client, None
+            if not stale.is_closed:
+                # Bound to another (possibly closed) loop: release best-effort, never leak silently.
+                with suppress(Exception):
+                    await stale.aclose()
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=60, transport=self.transport, follow_redirects=False
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def close(self):
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     @property
     def embedding_key(self):
@@ -44,14 +79,12 @@ class Models:
         if kind == "llm":
             rows = self.store.query("SELECT session_id FROM turns WHERE id=?", (tid,)) if tid else []
             headers.update(session_headers(self.settings, rows[0]["session_id"] if rows else self.utility_session_id))
+        client = await self._get_client()
         for attempt in range(2):
             start = time.monotonic()
             outcome, usage = "error", None
             try:
-                async with httpx.AsyncClient(timeout=60, transport=self.transport,
-                                             follow_redirects=False) as client:
-                    r = await client.post(base + endpoint, json=body,
-                                          headers=headers)
+                r = await client.post(base + endpoint, json=body, headers=headers)
                 if r.status_code in {429, 500, 502, 503, 504} and attempt == 0:
                     await asyncio.sleep(1)
                     continue
@@ -111,10 +144,11 @@ class Models:
                 raise UserError("视觉输入必须为不超过12MB的PNG页图。")
             content = [{"type": "text", "text": content},
                        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(image).decode()}}]
+        temperature = 0.0 if purpose in DETERMINISTIC_PURPOSES else 0.2
         data = await self.request("llm", "/chat/completions", {
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": content}],
-            "temperature": 0.2, "max_tokens": 1800,
+            "temperature": temperature, "max_tokens": 1800,
         }, tid, purpose)
         try:
             choice = data["choices"][0]
@@ -124,8 +158,9 @@ class Models:
             if not isinstance(content, str):
                 raise ValueError()
             text = content.strip()
-            if text.startswith("```json\n") and text.endswith("```"):
-                text = text[8:-3].strip()
+            fence = FENCE_RE.fullmatch(text)
+            if fence:
+                text = fence.group(1).strip()
             result = json.loads(text)
             if not isinstance(result, dict):
                 raise ValueError()

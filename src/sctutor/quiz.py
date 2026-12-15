@@ -57,6 +57,9 @@ class HintCheck(BaseModel):
     reason: str = Field(max_length=2000)
 
 
+TYPE_LABELS = {"choice": "单选", "blank": "填空", "short": "简答", "code": "代码"}
+
+
 def normalize(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
@@ -148,7 +151,21 @@ class Quiz:
                 if len(selected) >= count:
                     break
             if not review_id:
-                available.sort(key=lambda q: (min(priorities.get(cid, 100000) for cid in q["data"]["concept_ids"]), q["created"], q["id"]))
+                recent = {
+                    r["question_id"]: r["last_used"]
+                    for r in self.store.query(
+                        "SELECT i.question_id, MAX(q.created) last_used FROM quiz_items i "
+                        "JOIN quizzes q ON q.id=i.quiz_id JOIN quiz_owners o ON o.quiz_id=q.id "
+                        "WHERE o.account=? AND q.status!='cancelled' GROUP BY i.question_id",
+                        (self.store.account,),
+                    )
+                }
+                available.sort(key=lambda q: (
+                    min(priorities.get(cid, 100000) for cid in q["data"]["concept_ids"]),
+                    recent.get(q["id"], 0.0),
+                    q["created"],
+                    q["id"],
+                ))
                 for q in available:
                     if len(selected) >= count:
                         break
@@ -202,6 +219,7 @@ class Quiz:
             data = json.loads(row["snapshot"])
             public = {k: row[k] for k in ("id", "position", "attempts", "done", "hint")}
             public.update({k: data[k] for k in ("type", "prompt", "options")})
+            public["type_label"] = TYPE_LABELS.get(data["type"], data["type"])
             public["concepts"] = [r["name"] for r in self.knowledge.concepts() if r["id"] in data["concept_ids"]]
             if Policy(self.store).assess(concept_ids=data["concept_ids"], page_ids=data["page_ids"])["max_level"] < 2 and public["hint"]:
                 public["hint"] = "请根据已有思路再尝试一次；教师当前未开放概念提示。"
@@ -219,9 +237,10 @@ class Quiz:
     async def hint(self, data, answer):
         if Policy(self.store).assess(concept_ids=data["concept_ids"], page_ids=data["page_ids"])["max_level"] < 2:
             return "请根据已有思路再尝试一次；教师当前未开放概念提示。"
+        safe_question = {k: data[k] for k in ("type", "prompt", "options", "concept_ids") if k in data}
         for _ in range(3):
             try:
-                raw = await self.models.chat(rule("hint"), {"question": data, "student_answer": answer}, purpose="quiz-hint")
+                raw = await self.models.chat(rule("hint"), {"question": safe_question, "student_answer": answer}, purpose="quiz-hint")
                 text = Hint.model_validate(raw).text
                 verdict = HintCheck.model_validate(await self.models.chat(rule("tutor") + '\n独立检查下列小测提示是否只含L2信息、不泄露参考答案且有证据支持。仅输出{"passed":true或false,"level_ok":true或false,"supported":true或false,"reason":"原因"}。', {"question": data, "draft": text, "level": 2, "sources": self.knowledge.sources(data["page_ids"])}, purpose="quiz-hint-check"))
                 if verdict.passed and verdict.level_ok and verdict.supported:
@@ -285,6 +304,8 @@ class Quiz:
                     observe(c, cid, item["id"], bool(item["first_correct"]), now, self.store.mastery_table)
                 if item["review_id"]:
                     c.execute("UPDATE reviews SET status='completed' WHERE id=?", (item["review_id"],))
+                    if not item["first_correct"]:
+                        c.execute("INSERT OR IGNORE INTO reviews VALUES (?,?,?,?,?,'pending')", (uuid4().hex, item["question_id"], item["id"], 1, now + 86400))
                 else:
                     for days in ([7] if item["first_correct"] else [1, 3, 7]):
                         c.execute("INSERT OR IGNORE INTO reviews VALUES (?,?,?,?,?,'pending')", (uuid4().hex, item["question_id"], item["id"], days, now + days * 86400))
@@ -297,8 +318,27 @@ class Quiz:
         return self.view(qid)
 
     def reviews(self):
-        valid = {q["id"] for q in self.questions() if q["status"] == "approved" and q["available"]}
-        return [{**r, "available": r["question_id"] in valid} for r in self.store.query("SELECT r.* FROM reviews r JOIN quiz_items i ON i.id=r.origin_item JOIN quiz_owners o ON o.quiz_id=i.quiz_id WHERE o.account=? ORDER BY r.due,r.id", (self.store.account,))]
+        now = self.clock()
+        concepts_by_id = {c["id"]: c["name"] for c in self.knowledge.concepts()}
+        valid = {q["id"]: q for q in self.questions() if q["status"] == "approved" and q["available"]}
+        rows = self.store.query(
+            "SELECT r.* FROM reviews r JOIN quiz_items i ON i.id=r.origin_item "
+            "JOIN quiz_owners o ON o.quiz_id=i.quiz_id WHERE o.account=? ORDER BY r.due,r.id",
+            (self.store.account,),
+        )
+        result = []
+        for r in rows:
+            q = valid.get(r["question_id"])
+            available = q is not None
+            bucket = ("completed" if r["status"] == "completed"
+                      else "due" if available and r["due"] <= now
+                      else "upcoming")
+            q_concepts = ([concepts_by_id[cid] for cid in q["data"]["concept_ids"] if cid in concepts_by_id]
+                          if q else [])
+            q_type = TYPE_LABELS.get(q["data"]["type"], q["data"]["type"]) if q else ""
+            result.append({**r, "available": available, "bucket": bucket,
+                           "concepts": q_concepts, "type_label": q_type})
+        return result
 
     def citation(self, item_id, page_id):
         item = self.checked_item(item_id)

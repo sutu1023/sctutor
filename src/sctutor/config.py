@@ -1,5 +1,6 @@
 import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -9,6 +10,19 @@ from dotenv import load_dotenv
 
 class UserError(Exception):
     """Only deliberately safe messages may cross the API boundary."""
+
+
+def contains_term(haystack: str, term: str) -> bool:
+    """Case-insensitive literal match with ASCII word boundaries for ASCII identifier terms."""
+    needle = term.strip()
+    if not needle:
+        return False
+    low_haystack = haystack.casefold()
+    low_needle = needle.casefold()
+    if re.match(r"^[a-z0-9_]", low_needle) and re.search(r"[a-z0-9_]$", low_needle):
+        pattern = r"(?<![a-z0-9_])" + re.escape(low_needle) + r"(?![a-z0-9_])"
+        return bool(re.search(pattern, low_haystack))
+    return low_needle in low_haystack
 
 
 def flag(value):
@@ -31,6 +45,7 @@ class Settings:
     llm_provider: str = "openai"
     embedding_provider: str = "openai"
     embedding_revision: str = ""
+    embedding_query_prefix: str | None = None
     llm_profile: str = "standard"
     llm_allow_local: bool = False
     embedding_allow_local: bool = False
@@ -50,7 +65,9 @@ class Settings:
                 try:
                     kwargs[name] = (Path(value) if name.endswith("_dir") else
                                     flag(value.strip()) if isinstance(getattr(defaults, name), bool)
-                                    else int(value) if name == "port" else value.strip())
+                                    else int(value) if name == "port"
+                                    else value if name == "embedding_query_prefix"
+                                    else value.strip())
                 except ValueError:
                     raise UserError("PORT 必须是整数。") from None
         result = cls(**kwargs)
@@ -80,5 +97,5 @@ class Settings:
             raise UserError(f"{kind.upper()}_BASE_URL 必须是无凭据的 HTTPS 地址；本机HTTP需显式允许。")
         if not getattr(self, f"{kind}_model"):
             raise UserError(f"请配置 {kind.upper()}_MODEL。")
-        if self.llm_profile not in {"standard", "deepseek-json"}:
-            raise UserError("LLM_PROFILE 仅允许 standard 或 deepseek-json。")
+        if self.llm_profile not in {"standard", "openai-json", "deepseek-json"}:
+            raise UserError("LLM_PROFILE 仅允许 standard、openai-json 或 deepseek-json。")

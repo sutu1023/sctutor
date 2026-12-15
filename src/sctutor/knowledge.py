@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .config import UserError
+from .config import UserError, contains_term
 from .prompts import rule
 
 
@@ -76,7 +76,7 @@ class Knowledge:
     def expand(self, query):
         additions = []
         for a in self.aliases(approved=True):
-            if a["name"].casefold() in query.casefold() and a["canonical"] not in additions:
+            if contains_term(query, a["name"]) and a["canonical"] not in additions:
                 additions.append(a["canonical"])
         return query + ("\n相关课程术语：" + "、".join(additions[:12]) if additions else "")
 

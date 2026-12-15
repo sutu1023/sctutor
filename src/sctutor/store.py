@@ -85,6 +85,18 @@ CREATE TABLE IF NOT EXISTS turn_details (
 """
 
 
+L5_ORDER_NOTICE = "完整解答须本问题依次完成L1–L4；可发起新问题选择从L1开始。"
+
+
+def completed_l1_to_l4(levels):
+    """Single source of truth for L5 eligibility: completed levels must climb L1→L4 in order."""
+    expected = 1
+    for level in levels:
+        if level == expected:
+            expected += 1
+    return expected >= 5
+
+
 class Store:
     def __init__(self, data_dir: Path):
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -213,59 +225,141 @@ class Store:
                 c.execute("DELETE FROM sessions WHERE id=?", (sid,))
         return {"deleted": ids}
 
+    def _public_turns_for_session(self, sid, subset_ids=None):
+        from .learning import distinct_question_successes, mastered
+        from .policy import BLOCKED, Policy, PolicyInput
+        with self.connect() as c:
+            all_turns = [dict(r) for r in c.execute(
+                "SELECT * FROM turns WHERE session_id=? ORDER BY created,rowid", (sid,)
+            )]
+            if not all_turns:
+                return []
+            target_turns = (all_turns if subset_ids is None
+                            else [t for t in all_turns if t["id"] in subset_ids])
+            if not target_turns:
+                return []
+            tids = [t["id"] for t in target_turns]
+            placeholders = ",".join("?" for _ in tids)
+            details = {r["turn_id"]: {"reason": r["reason"], "closed": r["closed"]}
+                       for r in c.execute(f"SELECT turn_id,reason,closed FROM turn_details WHERE turn_id IN ({placeholders})", tids)}
+            requests = {r["turn_id"]: r["request_id"]
+                        for r in c.execute(f"SELECT turn_id,request_id FROM turn_requests WHERE turn_id IN ({placeholders})", tids)}
+            audits = {r["turn_id"]: r["n"]
+                      for r in c.execute(f"SELECT turn_id,count(*) n FROM audits WHERE turn_id IN ({placeholders}) GROUP BY turn_id", tids)}
+            contexts = {r["turn_id"]: dict(r)
+                        for r in c.execute(f"SELECT * FROM turn_context WHERE turn_id IN ({placeholders})", tids)}
+            externals = {r["turn_id"]: r["sources"]
+                         for r in c.execute(f"SELECT turn_id,sources FROM external_sources WHERE turn_id IN ({placeholders})", tids)}
+            prow = c.execute("SELECT * FROM teaching_policy WHERE id=1").fetchone()
+            policy_data = ({**PolicyInput().model_dump(), "version": 0} if not prow else
+                           {**PolicyInput().model_dump(), **json.loads(prow["data"]), "version": prow["version"]})
+            raw_concepts = [dict(r) for r in c.execute("SELECT * FROM concepts WHERE status='approved' ORDER BY name,id")]
+            existing_pages = {r["id"] for r in c.execute("SELECT id FROM pages")}
+            approved_concepts = []
+            available_concepts = []
+            for row in raw_concepts:
+                pages_list = json.loads(row["pages"])
+                pages_set = set(pages_list)
+                row["pages"] = pages_list
+                row["pages_set"] = pages_set
+                row["restricted"] = bool(row["restricted"])
+                approved_concepts.append(row)
+                if pages_list and pages_set <= existing_pages:
+                    available_concepts.append(row)
+            page_ids = set()
+            for t in target_turns:
+                for cit in json.loads(t["citations"]):
+                    page_ids.add(cit["id"])
+                ctx = contexts.get(t["id"])
+                if ctx:
+                    for cand in json.loads(ctx["candidates"]):
+                        page_ids.add(cand["id"])
+            pages_map = {}
+            if page_ids:
+                p_list = list(page_ids)
+                p_ph = ",".join("?" for _ in p_list)
+                for row in c.execute(
+                    f"SELECT p.id,p.text,p.notes,a.caption FROM pages p "
+                    f"LEFT JOIN page_assets a ON a.page_id=p.id WHERE p.id IN ({p_ph})",
+                    p_list,
+                ):
+                    pages_map[row["id"]] = "\n".join(v for k in ("text", "notes", "caption") if (v := row[k]))
+            states = {r["concept_id"]: dict(r) for r in c.execute(f"SELECT * FROM {self.mastery_table}")}
+            distinct = distinct_question_successes(self, c)
+
+        # Precompute per-turn ask-group questions and L5 progression from ordered session turns.
+        group_questions = {}
+        group_completed_levels = {}
+        current_questions = []
+        current_levels = []
+        for t in all_turns:
+            if t["action"] == "ask":
+                current_questions = []
+                current_levels = []
+            current_questions.append(t["question"])
+            if t["status"] == "completed":
+                current_levels.append(t["level"])
+            group_questions[t["id"]] = list(current_questions)
+            group_completed_levels[t["id"]] = list(current_levels)
+
+        results = []
+        for t in target_turns:
+            tid = t["id"]
+            citations = json.loads(t["citations"])
+            result = {k: (citations if k == "citations" else t[k])
+                      for k in ["id", "question", "action", "level", "status", "answer",
+                                "citations", "elapsed"]}
+            result.update(details.get(tid, {"reason": "", "closed": False}))
+            result["request_id"] = requests.get(tid)
+            result["rewrites"] = max(0, audits.get(tid, 0) - 1)
+            ctx = contexts.get(tid)
+            ids = json.loads(ctx["concepts"]) if ctx else []
+            candidates = json.loads(ctx["candidates"]) if ctx else []
+            turn_pages = {x["id"] for x in [*candidates, *citations]}
+            texts = [t["question"], *reversed(group_questions.get(tid, [t["question"]]))]
+            state = Policy.assess_preloaded(policy_data, approved_concepts, pages_map,
+                                            "\n".join(texts), ids, turn_pages)
+            ext = externals.get(tid)
+            if ext:
+                state["blocked"] |= not policy_data["web_search"]
+                state["blocked"] |= Policy.assess_preloaded(
+                    policy_data, approved_concepts, pages_map, text=ext)["blocked"]
+            result["l5_eligible"] = False
+            result["l5_notice"] = ""
+            if t["level"] == 4 and state["max_level"] == 5 and not state["blocked"]:
+                if completed_l1_to_l4(group_completed_levels.get(tid, [])):
+                    result["l5_eligible"] = True
+                else:
+                    result["l5_notice"] = L5_ORDER_NOTICE
+            result.update(max_level=state["max_level"], policy_version=state["version"],
+                          policy_blocked=state["blocked"] or t["level"] > state["max_level"],
+                          concepts=[], candidates=[])
+            if result["policy_blocked"]:
+                result.update(answer=BLOCKED, citations=[], reason="教师策略已限制此轮内容。")
+            elif ctx:
+                id_set = set(ids)
+                result["concepts"] = [
+                    {"id": x["id"], "name": x["name"],
+                     "probability": states[x["id"]]["probability"] if x["id"] in states else None,
+                     "mastered": mastered(self, [x["id"]], states=states, distinct_successes=distinct)}
+                    for x in available_concepts if x["id"] in id_set
+                ]
+                result["candidates"] = [x for x in candidates if x["id"] in existing_pages]
+            results.append(result)
+        return results
+
     def history(self, sid):
         self.require_session(sid)
         if not self.query("SELECT id FROM sessions WHERE id=?", (sid,)):
             raise UserError("会话不存在。")
-        return [self.public_turn(t) for t in self.query(
-            "SELECT * FROM turns WHERE session_id=? ORDER BY created,rowid", (sid,))]
+        return self._public_turns_for_session(sid)
 
     def turn(self, tid):
         self.require_turn(tid)
-        rows = self.query("SELECT * FROM turns WHERE id=?", (tid,))
+        rows = self.query("SELECT session_id FROM turns WHERE id=?", (tid,))
         if not rows:
             raise UserError("轮次不存在。")
-        return self.public_turn(rows[0])
-
-    def public_turn(self, t):
-        result = {k: (json.loads(t[k]) if k == "citations" else t[k])
-                  for k in ["id", "question", "action", "level", "status", "answer",
-                            "citations", "elapsed"]}
-        details = self.query("SELECT reason,closed FROM turn_details WHERE turn_id=?", (t["id"],))
-        result.update(details[0] if details else {"reason": "", "closed": False})
-        requests = self.query('SELECT request_id FROM turn_requests WHERE turn_id=?', (t['id'],))
-        result['request_id'] = requests[0]['request_id'] if requests else None
-        result["rewrites"] = max(0, self.query("SELECT count(*) n FROM audits WHERE turn_id=?", (t["id"],))[0]["n"] - 1)
-        from .policy import BLOCKED, Policy
-        policy = Policy(self)
-        state = policy.turn_state(t)
-        result['l5_eligible'] = False
-        result['l5_notice'] = ''
-        if t['level'] == 4 and state['max_level'] == 5 and not state['blocked']:
-            try:
-                self.require_l5(t)
-                result['l5_eligible'] = True
-            except UserError as exc:
-                result['l5_notice'] = str(exc)
-        result.update(max_level=state["max_level"], policy_version=state["version"],
-                      policy_blocked=state["blocked"] or t["level"] > state["max_level"],
-                      concepts=[], candidates=[])
-        if result["policy_blocked"]:
-            result.update(answer=BLOCKED, citations=[], reason="教师策略已限制此轮内容。")
-        else:
-            from .knowledge import Knowledge
-            from .learning import mastered
-            context = self.query("SELECT * FROM turn_context WHERE turn_id=?", (t["id"],))
-            if context:
-                ids = set(json.loads(context[0]["concepts"]))
-                states = {r["concept_id"]: r for r in self.query(f"SELECT * FROM {self.mastery_table}")}
-                result["concepts"] = [{"id": x["id"], "name": x["name"],
-                    "probability": states[x["id"]]["probability"] if x["id"] in states else None,
-                    "mastered": mastered(self, [x["id"]])}
-                    for x in Knowledge(self).concepts(approved=True) if x["id"] in ids]
-                result["candidates"] = [x for x in json.loads(context[0]["candidates"])
-                    if self.query("SELECT 1 FROM pages WHERE id=?", (x["id"],))]
-        return result
+        return self._public_turns_for_session(rows[0]["session_id"], subset_ids={tid})[0]
 
     def active_quiz(self):
         rows = self.query("SELECT q.id FROM quizzes q JOIN quiz_owners o ON o.quiz_id=q.id WHERE q.status='active' AND o.account=?", (self.account,))
@@ -352,12 +446,8 @@ class Store:
                 if row['id'] == turn['id']:
                     break
             levels = [r['level'] for r in group if r['status'] == 'completed']
-            expected = 1
-            for level in levels:
-                if level == expected:
-                    expected += 1
-            if expected < 5:
-                raise UserError('完整解答须本问题依次完成L1–L4；可发起新问题选择从L1开始。')
+            if not completed_l1_to_l4(levels):
+                raise UserError(L5_ORDER_NOTICE)
         if connection is not None:
             check(connection)
         else:
@@ -382,9 +472,11 @@ class Store:
 
     def context(self, sid, tid):
         self.require_session(sid)
-        turns = self.query("SELECT * FROM turns WHERE session_id=? AND id!=? "
-                           "AND status='completed' ORDER BY created DESC,rowid DESC LIMIT 4", (sid, tid))
-        public = [self.public_turn(t) for t in reversed(turns)]
+        rows = self.query("SELECT id FROM turns WHERE session_id=? AND id!=? "
+                          "AND status='completed' ORDER BY created DESC,rowid DESC LIMIT 4", (sid, tid))
+        if not rows:
+            return []
+        public = self._public_turns_for_session(sid, subset_ids={r["id"] for r in rows})
         return [{"question": t["question"], "answer": t["answer"]} for t in public
                 if not t["policy_blocked"]]
 

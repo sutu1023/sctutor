@@ -15,6 +15,8 @@ class OpenAIProvider:
         body = dict(body)
         if kind == "llm" and settings.llm_profile == "deepseek-json":
             body.update(thinking={"type": "disabled"}, response_format={"type": "json_object"})
+        elif kind == "llm" and settings.llm_profile == "openai-json":
+            body.update(response_format={"type": "json_object"})
         return endpoint, body
 
     def normalize(self, kind, response):
