@@ -4,10 +4,19 @@ import io
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from .config import UserError
 
 DAY = 86400
+
+
+def format_timestamp(value):
+    if value is None:
+        return "暂无数据"
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return str(value)
 
 
 @dataclass(frozen=True)
@@ -43,8 +52,8 @@ def csv_text(rows):
 
 def export_rows(data, kind):
     s = data['summary'] if kind == 'report' else data
-    rows = [['SC-Tutor', kind], ['开始（UTC时间戳，包含）', s['start']],
-            ['结束（UTC时间戳，不包含）', s['end']], ['生成时间', time.time()],
+    rows = [['SC-Tutor', kind], ['开始（UTC时间，包含）', format_timestamp(s['start'])],
+            ['结束（UTC时间，不包含）', format_timestamp(s['end'])], ['生成时间', format_timestamp(time.time())],
             ['说明', '掌握为当前快照，不是所选期间历史状态；仅本机演示记录'], ['指标', '值']]
     fields = ('mastered', 'total', 'first_correct', 'attempted', 'accuracy', 'review_concepts') if kind == 'report' else (
         'questions', 'ended', 'unfinished', 'failed_questions', 'average_end_level', 'l4_questions', 'l4_rate',
@@ -52,10 +61,10 @@ def export_rows(data, kind):
     rows.extend([field, s[field]] for field in fields)
     if kind == 'report':
         rows.append(['知识点', '当前概率', '独立证据数', '最近练习', '期间提问', '复习建议'])
-        rows.extend([x['name'], x['probability'], x['observations'], x['last_practiced'], x['asked_this_week'], x['reason']] for x in data['concepts'])
+        rows.extend([x['name'], x['probability'], x['observations'], format_timestamp(x['last_practiced']), x['asked_this_week'], x['reason']] for x in data['concepts'])
     else:
         rows.append(['疑难知识点', '未解决问题数'])
         rows.extend([x['name'], x['count']] for x in data['difficulties'])
         rows.append(['检查时间', '级别', '程序类别'])
-        rows.extend([x['created'], x['level'], x['category']] for x in data['recent_checks'])
+        rows.extend([format_timestamp(x['created']), x['level'], x['category']] for x in data['recent_checks'])
     return rows

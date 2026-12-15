@@ -1,7 +1,12 @@
 import argparse
 import asyncio
 import json
+import os
+import shutil
+import sqlite3
 import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings, UserError
@@ -16,6 +21,80 @@ from .vision import enhance
 
 def output(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _publish_exclusive(tmp_path, dest):
+    """Publish without clobbering. Hard link is atomic; FAT/exFAT/some network shares lack
+    hard links, so fall back to an exclusive create + copy."""
+    try:
+        os.link(tmp_path, dest)
+    except FileExistsError:
+        raise UserError("备份目标文件已存在，请换个路径或加 --overwrite。") from None
+    except OSError:
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise UserError("备份目标文件已存在，请换个路径或加 --overwrite。") from None
+        try:
+            with os.fdopen(fd, "wb") as out, open(tmp_path, "rb") as src:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+                out.flush()
+                os.fsync(out.fileno())
+        except BaseException:
+            Path(dest).unlink(missing_ok=True)
+            raise
+    Path(tmp_path).unlink(missing_ok=True)
+
+
+def backup_database(source_db, destination=None, overwrite=False):
+    source = Path(source_db).resolve()
+    if not source.is_file():
+        raise UserError("本地数据库尚未初始化，无需备份。")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    default_name = f"sctutor-backup-{stamp}.sqlite3"
+    if destination is None:
+        dest = (source.parent / "backups" / default_name).resolve()
+    else:
+        raw = Path(destination)
+        candidate = raw / default_name if raw.is_dir() else raw
+        # Check the unresolved path: resolve() would silently follow a symlink.
+        if candidate.is_symlink():
+            raise UserError("备份目标不能为符号链接。")
+        dest = candidate.resolve()
+    if dest == source:
+        raise UserError("备份目标不能与当前数据库文件相同。")
+    if dest.exists() and not overwrite:
+        raise UserError("备份目标文件已存在，请换个路径或加 --overwrite。")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".sctutor-backup-", suffix=".sqlite3")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        src_conn = sqlite3.connect(source, timeout=30)
+        dst_conn = sqlite3.connect(tmp_path)
+        try:
+            src_conn.backup(dst_conn)
+            integrity = dst_conn.execute("PRAGMA integrity_check").fetchone()
+            fk_issues = dst_conn.execute("PRAGMA foreign_key_check").fetchall()
+            if not integrity or integrity[0] != "ok" or fk_issues:
+                raise UserError("备份文件完整性校验失败，未写入目标路径。")
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        if overwrite:
+            os.replace(tmp_path, dest)
+        else:
+            _publish_exclusive(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return {
+        "status": "ok",
+        "source": str(source),
+        "backup": str(dest),
+        "size": dest.stat().st_size,
+        "integrity": "ok",
+    }
 
 
 async def run(args, settings):
@@ -49,6 +128,9 @@ async def run(args, settings):
                                  "需本机PowerPoint及自动化权限；未执行导出" if platform.system() == "Darwin" else
                                  "阻塞：原页增强仅支持macOS PowerPoint")
         output({"network_calls": 0, "checks": checks, "next": "填写.env后显式运行smoke可验证连接（可能收费）"})
+        return 0
+    if args.command == "backup":
+        output(backup_database(settings.data_dir / "sctutor.sqlite3", args.output, args.overwrite))
         return 0
     store = Store(settings.data_dir)
     models = Models(settings, store)
@@ -133,6 +215,9 @@ def main():
     smoke.add_argument("--question", help="同时验证已入库真实课件的完整对话，会产生云端调用费用")
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--questions", type=Path, required=True, help="自备JSON评测集路径；示例见交接验证指南")
+    backup = sub.add_parser("backup", help="在WAL模式下安全在线热备本地SQLite数据库")
+    backup.add_argument("--output", type=Path, default=None, help="备份输出文件路径或目录；默认写入 data/backups/")
+    backup.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的目标备份文件")
     args = parser.parse_args()
     try:
         settings = Settings.load()

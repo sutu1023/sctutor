@@ -14,7 +14,7 @@ from defusedxml import ElementTree as ET
 from .config import UserError
 from .policy import Policy
 from .pptx import parse_pptx
-from .rendering import digest
+from .rendering import digest, is_safe_external_rel
 
 MIB = 1024 * 1024
 
@@ -42,8 +42,8 @@ def validate_pptx(path):
             for name in names:
                 if name.endswith('.rels'):
                     for rel in ET.fromstring(z.read(name)):
-                        if rel.attrib.get('TargetMode', '').lower() == 'external':
-                            raise UserError('上传课件含外部链接，拒绝导入。')
+                        if rel.attrib.get('TargetMode', '').lower() == 'external' and not is_safe_external_rel(rel):
+                            raise UserError('上传课件含外部资源链接，拒绝导入。')
         if not parse_pptx(path):
             raise UserError('PPTX没有可解析页面。')
     except UserError:
@@ -168,10 +168,9 @@ class Materials:
     def pdf(self, anchor, origin):
         a = self.anchor(anchor, origin)
         ids = [x['id'] for x in self.store.query('SELECT id FROM pages WHERE doc_id=?', (a['doc_id'],))]
-        for pid in ids:
-            state = Policy(self.store).assess(page_ids=[pid])
-            if state['blocked'] or state['restricted']:
-                raise UserError('文档含禁答或作业限制页面，不能打开整份文件。')
+        state = Policy(self.store).assess(page_ids=ids)
+        if state['blocked'] or state['restricted']:
+            raise UserError('文档含禁答或作业限制页面，不能打开整份文件。')
         image = self.renderer.asset(self.store, anchor)
         path = (image.parent/'slides.pdf').resolve()
         try:
