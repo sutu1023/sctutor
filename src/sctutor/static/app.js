@@ -4,7 +4,7 @@ let session = null, turns = [], busy = false, quizActive = false;
 let pendingRecovery=false,recoveryRecord=null,turnController=null,waitTimer=null;
 const recoveryKey=()=> 'sctutor-pending-turn-'+identity.id;
 function saveRecovery(){try{if(recoveryRecord)sessionStorage.setItem(recoveryKey(),JSON.stringify(recoveryRecord));else sessionStorage.removeItem(recoveryKey());}catch{ /* Current input and in-memory recovery remain usable. */ }}
-let activeMaxLevel = 4, activeL5 = false;
+let activeMaxLevel = 4, activeL5 = false, indexedPages = null, pendingTurn = null;
 let identity = null, identityEpoch = 0, sessionSearchVersion = 0;
 const selectedSessions = new Set();
 const sessionKey = () => 'sctutor-session-' + identity.id;
@@ -20,9 +20,19 @@ async function api(path, options={}) {
 }
 function note(text){$('notice').textContent=text;}
 function controls(){
+  const effectiveMax=activeL5?5:Math.min(activeMaxLevel,4);
   document.querySelector('[data-level="5"]').textContent=activeL5?'L5 完整解答':'L5 未开放';
+  document.querySelectorAll('[data-level]').forEach(n=>{
+    const lvl=Number(n.dataset.level), unavailable=lvl>effectiveMax;
+    n.classList.toggle('unavailable',unavailable);
+    n.setAttribute('aria-disabled',String(unavailable));
+    n.title=unavailable?`当前教师策略最高开放到 L${effectiveMax}`:'';
+  });
   const locked=busy||pendingRecovery||turns.some(t=>t.status==='running');
-  for(const id of ['send','action','new-session'])$(id).disabled=locked || quizActive;
+  const noCourse=indexedPages===0&&!(typeof indexedCourses!=='undefined'&&indexedCourses.length);
+  $('send').disabled=locked || quizActive || noCourse;
+  $('send').title=noCourse?'尚未入库课件，请教师先上传并同步 PPTX。':'';
+  for(const id of ['action','new-session'])$(id).disabled=locked || quizActive;
   $('recover-turn').hidden=quizActive||!session||(!locked&&!recoveryRecord);$('recover-turn').disabled=busy;
   $('retry-turn').hidden=quizActive||!recoveryRecord||busy;$('retry-turn').disabled=turns.some(t=>t.status==='running');
   $('stop-waiting').hidden=!busy||!turnController;$('recovery-help').hidden=!busy&&!pendingRecovery&&!recoveryRecord;
@@ -44,12 +54,12 @@ function controls(){
 function render({bottom=false}={}){
   const box=$('messages'),follow=bottom||box.scrollHeight-box.scrollTop-box.clientHeight<70,position=box.scrollTop,feedback=$('turn-feedback');
   const expanded=new Set([...box.querySelectorAll('.check-details[open]')].map(x=>x.dataset.turn));feedback.remove();box.replaceChildren();
-  if(!turns.length){const n=el('div',undefined,'empty');n.append(el('h2','从一个真实困惑开始'),el('p','先说说你的理解，需要更多帮助时再逐级增加提示。'));box.append(n);}
+  if(!turns.length && !pendingTurn){const n=el('div',undefined,'empty');n.append(el('h2','从一个真实困惑开始'),el('p','先说说你的理解，需要更多帮助时再逐级增加提示。'));box.append(n);}
   for(const t of turns){
     const wrap=el('article',undefined,'turn');
     wrap.append(el('div',t.action==='upgrade'?'再给一点提示':t.question,'question'));
-    wrap.append(el('div',`L${t.level} · ${t.policy_blocked?'教师策略限制':t.status==='completed'?'泄题检查通过':t.status==='running'?'处理中':t.status==='safe'?'安全反馈':'请求未完成'}${t.elapsed!=null?' · '+t.elapsed.toFixed(1)+' 秒':''}`,'turn-meta'));
-    const details=el('details',undefined,'check-details');details.dataset.turn=t.id;details.open=expanded.has(t.id);details.append(el('summary','查看检查与重写详情'),el('p',`${t.reason || ''} · 重写 ${t.rewrites || 0} 次${t.closed?' · 问题已结束':''}${t.policy_blocked?' · 教师策略限制':''}`,'muted'));wrap.append(details);
+    wrap.append(el('div',`L${t.level} · ${t.policy_blocked?'教师策略限制':t.status==='completed'?'已通过检查':t.status==='running'?'处理中':t.status==='safe'?'安全反馈':'请求未完成'}${t.elapsed!=null?' · '+t.elapsed.toFixed(1)+' 秒':''}`,'turn-meta'));
+    const details=el('details',undefined,'check-details');details.dataset.turn=t.id;details.open=expanded.has(t.id);details.append(el('summary','查看本轮说明'),el('p',`${t.reason || ''} · 重写 ${t.rewrites || 0} 次${t.closed?' · 问题已结束':''}${t.policy_blocked?' · 教师策略限制':''}`,'muted'));wrap.append(details);
     wrap.append(answerContent(t.answer || '正在处理…'));
     if(t.l5_notice)wrap.append(el('p',t.l5_notice,'notice'));
     const refs=el('div',undefined,'refs');
@@ -60,6 +70,12 @@ function render({bottom=false}={}){
       refs.append(b);
     }
     wrap.append(refs);box.append(wrap);
+  }
+  if(pendingTurn){
+    const wrap=el('article',undefined,'turn turn-pending');wrap.id='pending-turn';
+    wrap.append(el('div',pendingTurn.question,'question'),el('div','处理中 · 等待检查完成','turn-meta'));
+    const ans=el('div',pendingTurn.stage || '正在处理…','answer');ans.id='pending-turn-stage';wrap.append(ans);
+    box.append(wrap);
   }
   const level=turns.at(-1)?.level || 1;
   document.querySelectorAll('[data-level]').forEach(n=>n.classList.toggle('active',Number(n.dataset.level)===level));
@@ -109,8 +125,8 @@ function renderTurnContext(t){
   box.append(el('p','候选不等于已引用依据，仅显示元数据；正文仍受提示级别限制。','muted'));
 }
 function showImage(url){const image=$('preview-image'),epoch=previewEpoch,account=identityEpoch,probe=new Image();image.hidden=true;image.removeAttribute('src');probe.onload=()=>{if(epoch===previewEpoch&&account===identityEpoch){image.src=url;image.hidden=false;}};probe.onerror=()=>{};probe.src=url;}
-async function refreshTurnState(){
-  if(!session||busy||quizActive)return;
+async function refreshTurnState({force=false}={}){
+  if(!session||(!force&&busy)||quizActive)return;
   const sid=session,epoch=identityEpoch;
   try{
     const data=await(await api('/api/sessions/'+sid)).json();if(epoch!==identityEpoch||sid!==session)return;
@@ -127,7 +143,7 @@ async function refreshTurnState(){
 }
 async function send(body,retry=false){
   if(busy||quizActive||(!retry&&pendingRecovery))return;
-  const epoch=identityEpoch;busy=true;controls();note('正在核对请求状态…');let done=false,success=false,httpRejected=false;
+  const epoch=identityEpoch;busy=true;pendingTurn={question:body.action==='upgrade'?'再给一点提示':(body.message || ''),stage:'正在核对请求状态…'};render({bottom:true});note('正在核对请求状态…');let done=false,success=false,httpRejected=false;
   const previous=retry?recoveryRecord:null;
   try{
     if(session){
@@ -151,7 +167,7 @@ async function send(body,retry=false){
         const block=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);let event='',data='';
         for(const line of block.split('\n')){if(line.startsWith('event: '))event=line.slice(7);if(line.startsWith('data: '))data+=line.slice(6);}
         if(!data)continue;const payload=JSON.parse(data);
-        if(event==='status')note(stages[payload.stage] || '处理中…');
+        if(event==='status'){const stageText=stages[payload.stage] || '处理中…';note(stageText);if(pendingTurn){pendingTurn.stage=stageText;const stageEl=$('pending-turn-stage');if(stageEl)stageEl.textContent=stageText;}}
         if(event==='answer'){success=payload.status==='completed';note(success?'已通过检查。你可以继续思考，或再增加一级提示。':payload.answer);}
         if(event==='error')note(payload.message);if(event==='done')done=true;
       }
@@ -163,11 +179,13 @@ async function send(body,retry=false){
   finally{
     clearInterval(waitTimer);waitTimer=null;turnController=null;
     if(epoch===identityEpoch){
-      busy=false;
+      pendingTurn=null;
       if(httpRejected&&recoveryRecord){recoveryRecord.terminal=true;saveRecovery();}
-      if(success){recoveryRecord=null;saveRecovery();}
+      if(success){recoveryRecord=null;pendingRecovery=false;saveRecovery();}
       // Fetch history even after success to reconcile publication/cancellation. Never resend here.
-      await refreshTurnState();render();await listSessions().catch(()=>{});
+      await refreshTurnState({force:true});
+      await listSessions().catch(()=>{});
+      if(epoch===identityEpoch){busy=false;render();}
     }
   }
 }
@@ -185,7 +203,7 @@ $('close-preview').onclick=clearPreview;
 async function initialize(){
   try{
     const health=await(await api('/api/health')).json();
-    const policy=await(await api('/api/policy')).json();activeMaxLevel=policy.max_level;activeL5=policy.l5;
+    const policy=await(await api('/api/policy')).json();activeMaxLevel=policy.max_level;activeL5=policy.l5;indexedPages=health.pages;
     $('health').textContent=`${health.pages} 页 · ${health.configured.llm&&health.configured.embedding?'模型已配置':'待配置密钥'}`;
     const active=await(await api('/api/quizzes/active')).json();
     if(active){quizActive=true;clearPreview();controls();window.dispatchEvent(new CustomEvent('quiz-resume',{detail:active}));return;}
@@ -197,10 +215,10 @@ async function initialize(){
   }catch(e){note(e.message);$('health').textContent='连接失败';}
 }
 function resetIdentity(){
-  identityEpoch++;identity=null;session=null;turns=[];quizActive=false;busy=false;pendingRecovery=false;recoveryRecord=null;turnController?.abort();turnController=null;clearInterval(waitTimer);waitTimer=null;quizDrafts.memory.clear();quizDrafts.failed=false;quizBusy=false;
+  identityEpoch++;identity=null;session=null;turns=[];quizActive=false;busy=false;pendingTurn=null;indexedPages=null;pendingRecovery=false;recoveryRecord=null;turnController?.abort();turnController=null;clearInterval(waitTimer);waitTimer=null;quizDrafts.memory.clear();quizDrafts.failed=false;quizBusy=false;
   document.querySelectorAll('.confirm-dialog').forEach(d=>d.close());$('wait-elapsed').textContent='';selectedSessions.clear();sessionSearchVersion++;
   currentQuiz=null;currentView='tutor';viewVersion++;adminQueueRefresh=null;clearTimeout(window.pipelineTimer);
-  $('course-navigation').replaceChildren();selectedCourseId=null;reportRanges.report=reportRanges.dashboard='';reportPeriods.report=reportPeriods.dashboard='7';
+  $('course-navigation').replaceChildren();selectedCourseId=null;indexedCourses=[];if(typeof renderCourseScope==='function')renderCourseScope();reportRanges.report=reportRanges.dashboard='';reportPeriods.report=reportPeriods.dashboard='7';
   $('sessions').replaceChildren();$('workspace').replaceChildren();$('workspace').hidden=true;$('tutor-view').hidden=false;
   $('session-search').value='';$('question').value='';$('action').value='ask';$('session-notice').textContent='';
   if($('session-dialog').open)$('session-dialog').close();

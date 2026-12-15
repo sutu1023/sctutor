@@ -1,6 +1,22 @@
 'use strict';
-let previewEpoch=0, materialContext=null, selectedCourseId=null;
+let previewEpoch=0, materialContext=null, selectedCourseId=null, indexedCourses=[];
 const reportRanges={report:'',dashboard:''}, reportPeriods={report:'7',dashboard:'7'};
+function renderCourseScope(){
+  const indicator=$('scope-indicator'), eyebrow=$('course-eyebrow');
+  const current=indexedCourses.find(x=>x.id===selectedCourseId);
+  if(eyebrow)eyebrow.textContent=current?current.file:indexedCourses.length?`已入库 ${indexedCourses.length} 份课件`:'COURSE TUTOR';
+  if(!indicator)return;
+  indicator.replaceChildren();
+  if(!indexedCourses.length){indicator.append(el('span','当前尚无已入库课件，请教师先上传并同步 PPTX。','muted'));return;}
+  if(current){
+    indicator.append(el('span',`本次检索：${current.file}（仅新问题生效）`));
+    const clear=el('button','切换为全部课件');clear.type='button';
+    clear.onclick=()=>{selectedCourseId=null;loadCourseNavigation().catch(e=>note(e.message));note('新问题将检索全部已入库课程。');};
+    indicator.append(clear);
+  }else{
+    indicator.append(el('span',`本次检索：全部已入库课件（${indexedCourses.length} 份）`,'muted'));
+  }
+}
 function resetMaterialPreview(){previewEpoch++;materialContext=null;$('material-controls')?.remove();$('material-location')?.remove();$('material-dialog')?.remove();}
 function previewValid(epoch,account,view){return epoch===previewEpoch&&account===identityEpoch&&view===viewVersion;}
 async function openEvidence(path,title){
@@ -63,7 +79,13 @@ function dateControls(kind,reload){
 }
 async function loadCourseNavigation(){
   const box=$('course-navigation');if(!box||quizActive)return;
-  const account=identityEpoch,rows=await(await api('/api/courses')).json();if(account!==identityEpoch||quizActive)return;box.replaceChildren();if(!rows.some(x=>x.id===selectedCourseId))selectedCourseId=null;const all=el('button','全部课程（不限定文件）');all.onclick=()=>{selectedCourseId=null;loadCourseNavigation().catch(e=>note(e.message));note('新问题将检索全部已入库课程。');};box.append(all);
+  const account=identityEpoch,rows=await(await api('/api/courses')).json();if(account!==identityEpoch||quizActive)return;
+  indexedCourses=rows;
+  box.replaceChildren();if(!rows.some(x=>x.id===selectedCourseId))selectedCourseId=null;
+  const all=el('button','全部课程（不限定文件）');all.classList.toggle('selected',selectedCourseId===null);
+  all.onclick=()=>{selectedCourseId=null;loadCourseNavigation().catch(e=>note(e.message));note('新问题将检索全部已入库课程。');};box.append(all);
   for(const d of rows){const b=el('button',`${d.file} · ${d.pages}页`);b.title=d.file;b.classList.toggle('selected',selectedCourseId===d.id);b.onclick=()=>{selectedCourseId=d.id;note('已选择 '+d.file+'，新问题将仅检索此文件；追问沿用原问题范围。');loadCourseNavigation().catch(()=>{});const candidates=[...turns].reverse().filter(t=>t.level>=3&&t.status==='completed'&&!t.policy_blocked).flatMap(t=>t.citations.filter(c=>c.file===d.file).map(c=>[t,c]));if(candidates.length){const [t,c]=candidates[0];openEvidence(`/api/turns/${t.id}/citations/${c.id}`,c.file).catch(e=>note(e.message));}else note('已选择 '+d.file+'。新问题仅检索此文件；达到L3或主动审核知识复习后可打开正文。');};box.append(b);}
   if(!rows.length)box.append(el('p','尚无已入库课件，请教师上传并同步。','muted'));
+  renderCourseScope();
+  if(typeof controls==='function')controls();
 }

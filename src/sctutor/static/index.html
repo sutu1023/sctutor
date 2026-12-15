@@ -27,12 +27,13 @@
 </aside>
 <main>
  <section id="tutor-view">
-  <header><div><span class="eyebrow">SOFTWARE CONSTRUCTION</span><h1>答疑</h1></div><span id="health" class="badge">连接中</span></header>
+  <header><div><span id="course-eyebrow" class="eyebrow">COURSE TUTOR</span><h1>答疑</h1></div><span id="health" class="badge">连接中</span></header>
   <div class="ladder" aria-label="提示阶梯"><span data-level="1">L1 追问</span><span data-level="2">L2 概念</span><span data-level="3">L3 课件</span><span data-level="4">L4 步骤</span><span data-level="5">L5 完整解答</span></div>
-  <section id="messages" aria-live="polite"><div class="empty"><h2>从一个真实困惑开始</h2><p>例如：GitHub Copilot 支持哪些开发环境？</p><p>先说说你的理解。需要更多帮助时，再逐级增加提示。</p></div></section>
+  <section id="messages" aria-live="polite"><div class="empty"><h2>从一个真实困惑开始</h2><p>输入课程中的任意概念或疑问，先说说你的理解。</p><p>需要更多帮助时，再逐级增加提示。</p></div></section>
   <button id="latest-answer" type="button" hidden>查看最新回答</button>
   <section id="turn-feedback" aria-label="最新回答操作"><p id="level-description" class="muted"></p><div class="actions"><button type="button" id="think" disabled>我再想想</button><button type="button" id="upgrade" disabled>再给一点提示</button><button type="button" id="understood" disabled>我懂了</button></div><p id="feedback-reason" class="muted" role="status"></p></section>
   <section class="composer"><div id="notice" role="status">回答通过独立检查后才会展示；这不保证绝对没有错误。</div>
+    <div id="scope-indicator" class="scope-indicator" aria-live="polite"></div>
     <form id="question-form"><label for="question">你的问题</label><textarea id="question" maxlength="4000" rows="3" placeholder="描述你的问题，或写下你已经尝试的思路……" required></textarea>
     <div class="actions"><select id="action" aria-label="问题类型"><option value="ask">新问题（自适应 L1 / L2）</option><option value="ask-l1">新问题（从L1完整阶梯开始）</option><option value="followup">继续当前问题（保持级别）</option></select><button id="send" class="primary" type="submit">发送</button></div></form>
     <p id="question-mode-help" class="muted">新问题开始独立提示阶梯；继续当前问题不会自动升级。</p>

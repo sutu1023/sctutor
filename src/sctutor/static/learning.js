@@ -1,5 +1,6 @@
 'use strict';
 let currentQuiz=null, currentView='tutor', viewVersion=0;
+const QUIZ_TYPE_LABELS={choice:'单选',blank:'填空',short:'简答',code:'代码'};
 function pageNotice(message){let n=$('workspace-notice');if(!n){n=el('p',undefined,'notice');n.id='workspace-notice';$('workspace').prepend(n);}n.textContent=message;}
 function actionButton(text, fn, cls){const b=el('button',text,cls);b.onclick=async()=>{b.disabled=true;try{await fn();}catch(e){pageNotice(e.message);}finally{b.disabled=false;}};return b;}
 async function jsonApi(path, body, method='POST'){return (await api(path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();}
@@ -42,11 +43,32 @@ async function showQuizHome(){
   if(currentQuiz && currentQuiz.status==='active'){renderQuiz(currentQuiz);return;}
   const box=workspace('小测','只使用审核题；首次错误可获得受检概念提示再答一次。作答期间不看课件，完成后核对出处。');
   box.append(actionButton('按薄弱知识点开始小测（3题）',()=>startQuiz({count:3}),'primary'));
-  await todayTasks(box);
+  const slot=el('div');slot.id='today-tasks-slot';box.append(slot);
+  const tasks=await(await api('/api/reviews')).json();
   if(!box.isConnected)return;
-  const tasks=await(await api('/api/reviews')).json();if(!box.isConnected)return;box.append(el('h2','复测安排'));
-  if(!tasks.length)box.append(el('p','交卷后会显示1/3/7天复测或一周抽查安排。'));
-  for(const r of tasks){const row=el('article',undefined,'card');row.append(el('p',`${new Date(r.due*1000).toLocaleString()} · 第${r.interval}天 · ${r.status==='completed'?'已完成':r.available?'待复测':'题目或来源不可用'}`));if(r.status==='pending' && r.available && r.due<=Date.now()/1000)row.append(actionButton('开始到期复测',()=>startQuiz({review_id:r.id,count:1})));box.append(row);}
+  await todayTasks(box,tasks);
+  if(!box.isConnected)return;
+  box.append(el('h2','复测安排'));
+  if(!tasks.length){box.append(el('p','交卷后会显示1/3/7天复测或一周抽查安排。','muted'));return;}
+  const now=Date.now()/1000;
+  const groups=[
+    ['今天到期',tasks.filter(r=>r.status==='pending'&&r.available&&r.due<=now)],
+    ['以后待复测',tasks.filter(r=>r.status==='pending'&&(!r.available||r.due>now))],
+    ['已完成',tasks.filter(r=>r.status==='completed')]
+  ];
+  for(const [label,rows] of groups){
+    if(!rows.length)continue;
+    const section=el('section',undefined,'review-group');section.append(el('h3',`${label}（${rows.length}）`));
+    for(const r of rows){
+      const row=el('article',undefined,'card');
+      const topic=[r.concepts?.length?r.concepts.join('、'):'',r.type_label || ''].filter(Boolean).join(' · ');
+      if(topic)row.append(el('p',topic));
+      row.append(el('p',`${new Date(r.due*1000).toLocaleString()} · 第${r.interval}天 · ${r.status==='completed'?'已完成':r.available?(r.due<=now?'已到期':'待复测'):'题目或来源不可用'}`,'muted'));
+      if(r.status==='pending' && r.available && r.due<=now)row.append(actionButton('开始到期复测',()=>startQuiz({review_id:r.id,count:1}),'primary'));
+      section.append(row);
+    }
+    box.append(section);
+  }
 }
 function renderQuiz(q){
   const priorScroll=$('workspace').scrollTop,focused=document.activeElement?.id;
@@ -57,16 +79,39 @@ function renderQuiz(q){
   box.append(metricCards([['作答进度',`${done} / ${q.items.length}`,'所有题终结后方可交卷'],['考查知识点',[...new Set(q.items.flatMap(x=>x.concepts))].join('、') || '来源不可用','作答期间不显示课件'],['复测规则','1 / 3 / 7 天','首次错误安排复测；首次答对7天抽查']]));
   const progress=el('progress');progress.max=q.items.length || 1;progress.value=done;progress.setAttribute('aria-label','小测完成进度');box.append(progress);
   for(const item of q.items){
-    const card=el('article',undefined,'card');card.append(el('h2',`第 ${item.position+1} 题 · ${item.type}`),el('p',item.prompt,'prewrap'),el('p',`考查：${item.concepts.join('、')} · 已答 ${item.attempts} 次`,'muted'));
+    const typeLabel=item.type_label || QUIZ_TYPE_LABELS[item.type] || item.type;
+    const card=el('article',undefined,'card');card.append(el('h2',`第 ${item.position+1} 题 · ${typeLabel}`),el('p',item.prompt,'prewrap'),el('p',`考查：${item.concepts.join('、')} · 已答 ${item.attempts} 次`,'muted'));
     if(!item.available){card.append(el('p','题目或来源已变化，请取消后重新开始。','notice'));box.append(card);continue;}
     if(item.done){quizDrafts.remove(q.id,item.id);card.append(el('p',item.first_correct?'首次答对':'首次答错，将安排复测'),el('h3','参考解答'),el('p',item.answer,'prewrap'),el('p',item.rubric,'prewrap'),el('p',item.feedback,'muted'));const refs=el('div',undefined,'refs');for(const c of item.citations)refs.append(actionButton(`${c.file} · 第${c.page}页`,()=>previewSource(`/api/quiz-items/${item.id}/citations/${c.id}`,`${c.file} · 第${c.page}页`)));card.append(refs);}
     else if(active){
       if(item.hint)card.append(el('p',item.hint,'notice'));
       let input;
-      if(item.type==='choice'){input=el('select');input.append(new Option('请选择…',''));for(const opt of item.options)input.append(new Option(opt,opt));}
+      if(item.type==='choice'){
+        // Native select is only the value/draft holder; the radiogroup below is the sole visible control.
+        input=el('select');input.hidden=true;input.append(new Option('请选择…',''));
+        for(const opt of item.options)input.append(new Option(opt,opt));
+        const choiceList=el('div',undefined,'choice-options');choiceList.setAttribute('role','radiogroup');choiceList.setAttribute('aria-label',`第${item.position+1}题选项`);
+        const syncChoice=()=>{const buttons=[...choiceList.querySelectorAll('.choice-option')],hasValue=buttons.some(b=>b.dataset.value===input.value);buttons.forEach((b,i)=>{const activeOpt=b.dataset.value===input.value;b.classList.toggle('selected',activeOpt);b.setAttribute('aria-checked',String(activeOpt));b.tabIndex=activeOpt||(!hasValue&&i===0)?0:-1;});};
+        const choose=(btn)=>{input.value=btn.dataset.value;input.dispatchEvent(new Event('input'));syncChoice();btn.focus();};
+        item.options.forEach((opt,i)=>{
+          const btn=el('button',opt,'choice-option');btn.type='button';btn.id=`quiz-choice-${item.id}-${i}`;btn.dataset.value=opt;btn.setAttribute('role','radio');
+          btn.onclick=()=>choose(btn);
+          choiceList.append(btn);
+        });
+        choiceList.addEventListener('keydown',e=>{
+          const step={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key];if(!step)return;
+          const buttons=[...choiceList.querySelectorAll('.choice-option')],at=buttons.indexOf(document.activeElement);if(at<0)return;
+          e.preventDefault();choose(buttons[(at+step+buttons.length)%buttons.length]);
+        });
+        input.onchange=syncChoice;
+        input.addEventListener('input',syncChoice);
+        card.append(choiceList);
+        input.dataset.syncChoice='1';
+      }
       else{input=el('textarea');input.maxLength=6000;input.rows=3;input.placeholder='先凭记忆写下你的答案';}
-      input.id='quiz-answer-'+item.id;input.value=quizDrafts.read(q.id,item.id);input.oninput=()=>quizDrafts.save(q.id,item.id,input.value);
+      input.id='quiz-answer-'+item.id;input.value=quizDrafts.read(q.id,item.id);input.addEventListener('input',()=>quizDrafts.save(q.id,item.id,input.value));
       input.setAttribute('aria-label',`第${item.position+1}题答案`);card.append(input);
+      if(input.dataset.syncChoice)input.dispatchEvent(new Event('change'));
       const submit=actionButton(item.attempts?'再试一次':'提交答案',()=>quizMutation(async()=>{if(!input.value.trim())throw Error('请输入答案。');const epoch=identityEpoch;quizDrafts.save(q.id,item.id,input.value);const next=await jsonApi(`/api/quiz-items/${item.id}/answers`,{answer:input.value,attempt:item.attempts+1,request_id:crypto.randomUUID()});if(epoch!==identityEpoch)return;currentQuiz=next;if(currentView==='quiz')renderQuiz(next);}), 'primary quiz-mutation');submit.id='quiz-submit-'+item.id;card.append(submit);
     }
     box.append(card);

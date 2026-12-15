@@ -161,7 +161,7 @@ def main():
                 b.js("showView('dashboard')")
                 b.wait("document.querySelector('.date-controls')")
                 b.js("document.querySelector('.date-controls select').value='30';document.querySelector('.date-controls button').click()")
-                b.wait("reportRanges.dashboard.includes('start=') && document.querySelector('#policy-keywords')")
+                b.wait("reportRanges.dashboard.includes('start=') && document.querySelector('#teaching-check-log')")
                 assert b.js("document.querySelector('.date-controls select').value==='30'")
                 b.js("document.querySelector('[aria-label=导出CSV]').click()")
                 b.wait("downloads.some(x=>x.name==='sctutor-dashboard.csv'&&x.text.includes('questions'))")

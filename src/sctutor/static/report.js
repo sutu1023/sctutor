@@ -1,7 +1,7 @@
 'use strict';
 function renderLearningReport(data){
   const box=workspace('学习报告',data.notice);box.classList.add('report-workspace');box.append(dateControls('report',showReport));
-  const state={tab:'overview',filter:'all',search:'',pages:{overview:0,review:0},selected:data.concepts[0]?.id},byId=new Map(data.concepts.map(x=>[x.id,x]));
+  const state={tab:'overview',filter:'all',search:'',pages:{overview:0,review:0},selected:data.concepts[0]?.id,showMasteredInReview:false},byId=new Map(data.concepts.map(x=>[x.id,x]));
   const mastery=x=>x.probability===null?'未评估':`掌握估计 ${Math.round(x.probability*100)}%`;
   const band=x=>x.probability===null?'unknown':x.mastered?'mastered':x.probability<.5?'weak':'developing';
   if(data.summary){const s=data.summary;box.append(el('p',`${new Date(s.start*1000).toLocaleDateString()} — ${new Date(s.end*1000).toLocaleDateString()} · 当前账号所选期间（掌握为当前快照）`,'muted'),metricCards([['已达掌握门槛',`${s.mastered} / ${s.total}`,'概率与独立证据双门槛'],['期间涉及知识点',s.involved.length,'包括期间追问'],['首次作答正确率',s.accuracy===null?'暂无证据':`${Math.round(s.accuracy*100)}%`,`${s.first_correct} / ${s.attempted} 次已交卷题目`],['建议复习',s.review_concepts,'未评估或仍需练习']]));}
@@ -19,7 +19,8 @@ function renderLearningReport(data){
     if(!dialog.isConnected)return;
     state.selected=x.id;dialog.replaceChildren();const close=el('button','关闭详情');close.className='dialog-close';close.onclick=()=>dialog.close();
     const title=el('h2',x.name);title.id='concept-'+x.id;title.tabIndex=-1;dialog.setAttribute('aria-labelledby',title.id);
-    dialog.append(close,title,el('p',`${mastery(x)} · ${x.observations} 次证据${x.asked_this_week?' · 期间提问':''}`,'muted'),el('p',x.mastered?'已达到自适应起点门槛':'尚未达到起点门槛；概率并非可靠教育诊断。','muted'));
+    const evidenceText=x.distinct_successes!=null?`${x.observations} 次证据 · ${x.distinct_successes} 道独立题首次答对`:`${x.observations} 次证据`;
+    dialog.append(close,title,el('p',`${mastery(x)} · ${evidenceText}${x.asked_this_week?' · 期间提问':''}`,'muted'),el('p',x.mastered?'已达到自适应起点门槛':'尚未达到起点门槛；概率并非可靠教育诊断。','muted'));
     const progress=el('progress');progress.max=1;progress.value=x.probability || 0;progress.setAttribute('aria-label',x.probability===null?'尚无掌握证据':'掌握概率估计');dialog.append(progress);
     if(x.last_practiced)dialog.append(el('p','最近练习：'+new Date(x.last_practiced*1000).toLocaleString(),'muted'));
     dialog.append(el('p',x.reason,'prewrap'));const prereqs=data.relations.filter(r=>r.target===x.id).map(r=>byId.get(r.prerequisite)).filter(Boolean);
@@ -29,7 +30,11 @@ function renderLearningReport(data){
     const error=el('p',undefined,'notice');error.setAttribute('role','status');dialog.append(error,studyButton(x));
     if(!dialog.open)dialog.showModal();title.focus();
   }
-  function filtered(){const term=state.search.toLocaleLowerCase();return data.concepts.filter(x=>(!term||x.name.toLocaleLowerCase().includes(term))&&(state.filter==='all'||state.filter==='asked'&&x.asked_this_week||band(x)===state.filter));}
+  function filtered(){
+    const term=state.search.toLocaleLowerCase();
+    const hideMastered=state.tab==='review'&&state.filter==='all'&&!term&&!state.showMasteredInReview;
+    return data.concepts.filter(x=>(!hideMastered||!x.mastered)&&(!term||x.name.toLocaleLowerCase().includes(term))&&(state.filter==='all'||state.filter==='asked'&&x.asked_this_week||band(x)===state.filter));
+  }
   function pager(total,size,page,change){const max=Math.max(1,Math.ceil(total/size)),nav=el('div',undefined,'list-pager'),before=el('button','上一页'),after=el('button','下一页');before.disabled=page===0;after.disabled=page>=max-1;before.onclick=()=>change(page-1);after.onclick=()=>change(page+1);nav.append(before,el('span',`共 ${total} 项 · 第 ${page+1} / ${max} 页`),after);return nav;}
   function focusGraph(selected){
     const incoming=data.relations.filter(r=>r.target===selected.id),outgoing=data.relations.filter(r=>r.prerequisite===selected.id);
@@ -49,9 +54,17 @@ function renderLearningReport(data){
     const scroll=box.scrollTop,rows=filtered(),size=state.tab==='overview'?6:5,total=Math.max(1,Math.ceil(rows.length/size));state.pages[state.tab]=Math.min(state.pages[state.tab],total-1);
     overviewTab.classList.toggle('selected',state.tab==='overview');reviewTab.classList.toggle('selected',state.tab==='review');overviewTab.setAttribute('aria-pressed',String(state.tab==='overview'));reviewTab.setAttribute('aria-pressed',String(state.tab==='review'));
     content.replaceChildren();
+    const masteredCount=data.concepts.filter(x=>x.mastered).length;
     if(!rows.length){content.append(el('p',data.concepts.length?'没有匹配知识点，请调整关键词或筛选条件。':'尚无审核通过的知识点，请教师先处理并审核课程内容。','empty-state'));return;}
     if(!rows.some(x=>x.id===state.selected))state.selected=rows[0].id;
-    const layout=el('div',undefined,state.tab==='overview'?'compact-report-layout':'review-plan-layout'),list=el('section',undefined,'concept-list');list.id=state.tab==='overview'?'concept-list':'review-plan-list';list.append(el('h2',state.tab==='overview'?'知识点 · 点击聚焦':'建议复习'));
+    const layout=el('div',undefined,state.tab==='overview'?'compact-report-layout':'review-plan-layout'),list=el('section',undefined,'concept-list');list.id=state.tab==='overview'?'concept-list':'review-plan-list';
+    if(state.tab==='review'&&state.filter==='all'&&!state.search&&masteredCount>0){
+      const head=el('div',undefined,'review-plan-hint');
+      head.append(el('h2','建议复习'),el('span',state.showMasteredInReview?`含 ${masteredCount} 个已达门槛`:`已隐藏 ${masteredCount} 个已达门槛`,'muted'));
+      const toggle=el('button',state.showMasteredInReview?'仅看未掌握':'显示全部');toggle.type='button';
+      toggle.onclick=()=>{state.showMasteredInReview=!state.showMasteredInReview;state.pages.review=0;render();};
+      head.append(toggle);list.append(head);
+    }else list.append(el('h2',state.tab==='overview'?'知识点 · 点击聚焦':'建议复习'));
     for(const x of rows.slice(state.pages[state.tab]*size,(state.pages[state.tab]+1)*size)){
       const card=el('article',undefined,'card concept-row '+(state.selected===x.id?'selected':''));card.dataset.conceptId=x.id;
       const title=el('button',x.name,'concept-title');title.title=x.name;title.onclick=()=>{state.selected=x.id;if(state.tab==='overview')render();else openConcept(x);};

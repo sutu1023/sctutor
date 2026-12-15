@@ -50,18 +50,31 @@ async function quizMutation(fn){
   try{await fn();}finally{quizBusy=false;controls();document.querySelectorAll('.quiz-mutation').forEach(n=>n.disabled=false);}
 }
 
-async function todayTasks(box){
+async function todayTasks(box, prefetchedTasks=null){
   const epoch=identityEpoch,version=viewVersion;
-  const [tasks,data]=await Promise.all(['/api/reviews','/api/report'].map(async path=>(await api(path)).json()));
+  const [tasks,data]=prefetchedTasks
+    ?[prefetchedTasks,await(await api('/api/report')).json()]
+    :await Promise.all(['/api/reviews','/api/report'].map(async path=>(await api(path)).json()));
   if(epoch!==identityEpoch||version!==viewVersion||!box.isConnected||quizActive)return;
   const section=el('section',undefined,'card today-tasks');section.id='today-tasks';section.append(el('h2','今日学习'),el('p','先完成到期复测，再补齐薄弱前置知识；完成后查看学习报告。','muted'));
   const due=tasks.filter(x=>x.status==='pending'&&x.available&&x.due<=Date.now()/1000);
   if(due.length){section.append(el('p',`有 ${due.length} 项到期复测 · 根据已保存的复测计划`));section.append(actionButton('开始最早到期复测',()=>startQuiz({review_id:[...due].sort((a,b)=>a.due-b.due)[0].id,count:1}),'primary'));}
   else section.append(el('p','暂无可用的到期复测。','muted'));
   const eligible=data.concepts.filter(x=>!x.restricted&&!x.mastered),byId=new Map(eligible.map(x=>[x.id,x]));
-  const first=eligible[0], prereq=first?.prerequisites?.map(x=>byId.get(x.id)).find(Boolean),target=prereq || first;
+  let target=null, prereq=false;
+  if(Array.isArray(data.recommended)&&data.recommended.length){
+    const rec=data.recommended.find(r=>byId.has(r.id));
+    if(rec){target=byId.get(rec.id);prereq=!!rec.is_prerequisite;}
+  }
+  if(!target){
+    const first=eligible[0], p=first?.prerequisites?.map(x=>byId.get(x.id)).find(Boolean);
+    target=p || first || null;prereq=!!p;
+  }
   if(target){section.append(el('h3',`${prereq?'先补前置：':'建议复习：'}${target.name}`),el('p',target.reason || '尚未评估，先复习依据，再通过小测提供证据。','muted'));
     section.append(actionButton('查看复习依据',async()=>{await showView('review');if(epoch!==identityEpoch||quizActive)return;const search=$('report-search');if(search){search.value=target.name;search.dispatchEvent(new Event('input'));const row=[...document.querySelectorAll('.concept-row')].find(n=>n.dataset.conceptId===target.id);row?.querySelector('.concept-title')?.click();}}),actionButton('练习此知识点',()=>startQuiz({concept_id:target.id,count:3})));}
   else section.append(el('p','暂无可用薄弱知识任务；可查看报告，或请教师先审核知识点和题目。','muted'));
-  section.append(actionButton('查看学习报告',()=>showView('report')));box.insertBefore(section,box.children[3] || null);
+  section.append(actionButton('查看学习报告',()=>showView('report')));
+  const slot=box.querySelector('#today-tasks-slot');
+  if(slot)slot.replaceChildren(section);
+  else box.insertBefore(section,box.children[3] || null);
 }

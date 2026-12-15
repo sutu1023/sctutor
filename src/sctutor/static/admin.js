@@ -11,8 +11,19 @@ async function showAdmin(){
   if(currentView!=='admin'||version!==viewVersion)return;
   const box=workspace('课程内容管理','默认只看待审核内容。展开单条核对来源，批准后自动移出待审队列；已批准内容可切换状态查看。');
   const uploads=el('details',undefined,'card upload-panel');uploads.id='course-upload';uploads.append(el('summary','上传课件 / 同步课程目录'),el('p','仅上传PPTX到本地受管目录；上传不收费、不自动入库。同步会调用嵌入API，原页/知识另由处理流程完成。本机网盘文件夹须已配置为课程目录。每次≤10个、单50MiB/总100MiB，同名不同内容拒绝覆盖。','muted'));
-  const files=el('input');files.type='file';files.multiple=true;files.accept='.pptx';files.id='course-files';files.setAttribute('aria-label','选择PPTX课件');const uploadResult=el('p',undefined,'notice');uploadResult.id='upload-result';
-  uploads.append(files,actionButton('上传课件',async()=>{if(!files.files.length||files.files.length>10)throw Error('请选择1至10个PPTX。');const body=new FormData();for(const f of files.files)body.append('files',f);const result=await(await api('/api/admin/upload',{method:'POST',body})).json();if(version!==viewVersion||!uploads.isConnected)return;uploadResult.textContent=result.files.map(x=>`${x.file} · ${x.status} · ${x.message}`).join('\n');if(result.files.every(x=>x.status!=='error'))files.value='';}),actionButton('同步课程目录',async()=>{const result=await(await api('/api/admin/ingest',{method:'POST'})).json();if(version!==viewVersion||!uploads.isConnected)return;uploadResult.textContent=JSON.stringify(result,null,2);await refreshPipeline();await loadCourseNavigation();}),uploadResult);box.append(uploads);
+  const files=el('input');files.type='file';files.multiple=true;files.accept='.pptx';files.id='course-files';files.setAttribute('aria-label','选择PPTX课件');const uploadResult=el('div',undefined,'step-list');uploadResult.id='upload-result';uploadResult.setAttribute('role','status');
+  const statusLabels={uploaded:'已上传',skipped:'已存在未重复写入',indexed:'已入库',unchanged:'未变化',deleted:'已删除',added:'新增',modified:'更新',error:'失败'};
+  function renderFileSteps(items){
+    uploadResult.replaceChildren();
+    for(const x of items){
+      const row=el('div',undefined,'step-row');
+      const label=statusLabels[x.change || x.status] || x.status;
+      row.append(el('strong',x.file),el('span',`${label} (${x.status})${x.pages!=null?' · '+x.pages+'页':''}`,'badge'));
+      if(x.message)row.append(el('p',x.message,'muted'));
+      uploadResult.append(row);
+    }
+  }
+  uploads.append(files,actionButton('上传课件',async()=>{if(!files.files.length||files.files.length>10)throw Error('请选择1至10个PPTX。');const body=new FormData();for(const f of files.files)body.append('files',f);const result=await(await api('/api/admin/upload',{method:'POST',body})).json();if(version!==viewVersion||!uploads.isConnected)return;renderFileSteps(result.files);if(result.files.every(x=>x.status!=='error'))files.value='';}),actionButton('同步课程目录',async()=>{const result=await(await api('/api/admin/ingest',{method:'POST'})).json();if(version!==viewVersion||!uploads.isConnected)return;renderFileSteps(result);await refreshPipeline();await loadCourseNavigation();}),uploadResult);box.append(uploads);
   const queue=reviewQueue(data,questions,pages,version);box.append(queue.element);adminQueueRefresh=queue.refresh;
   const tools=el('details',undefined,'card admin-tools');tools.id='admin-tools';tools.append(el('summary','课件处理与生成 · 按需展开'));
   const summary=el('section',undefined,'processing-summary');summary.id='processing-summary';tools.append(summary);
@@ -22,7 +33,7 @@ async function showAdmin(){
   automation.append(actionButton('一键处理课件',async()=>{await jsonApi('/api/admin/pipeline',{generate_questions:generate.checked,review_questions:review.checked});pageNotice('已启动处理；自动审核不保证绝对正确。');await refreshPipeline();},'primary'));
   const progress=el('div');progress.id='pipeline-progress';automation.append(progress);tools.append(automation);
   const actions=el('div',undefined,'actions');
-  actions.append(actionButton('增量入库',async()=>{await api('/api/admin/ingest',{method:'POST'});await refreshPipeline();pageNotice('增量处理完成，详情见处理概况。');}),actionButton('PowerPoint原页 + 少字页图片说明',async()=>{pageNotice('正在处理图片，可能需要macOS自动化授权。');await api('/api/admin/enhance',{method:'POST'});await refreshPipeline();pageNotice('原页与图片处理已完成。');}));tools.append(actions);
+  actions.append(el('span','仅需同步文本索引时请使用上方「上传课件 / 同步课程目录」。','muted'),actionButton('PowerPoint原页 + 少字页图片说明',async()=>{pageNotice('正在处理图片，可能需要macOS自动化授权。');await api('/api/admin/enhance',{method:'POST'});await refreshPipeline();pageNotice('原页与图片处理已完成。');}));tools.append(actions);
   const extraction=el('details',undefined,'card');extraction.append(el('summary','按页抽取知识点（每批最多8页）'));
   const select=el('select');select.multiple=true;select.size=5;select.setAttribute('aria-label','抽取来源页');for(const p of pages)select.append(new Option(`${p.file} · 第${p.page}页 · ${p.title}`,p.id));
   extraction.append(select,actionButton('抽取为待审候选',async()=>{const ids=[...select.selectedOptions].map(x=>x.value);if(!ids.length||ids.length>8)throw Error('请选择1至8页。');await jsonApi('/api/admin/extract',{page_ids:ids});await queue.refresh();queue.select('concepts','pending');pageNotice('候选已加入待审队列，未自动批准。');},'primary'));tools.append(extraction);
@@ -119,7 +130,24 @@ async function refreshPipeline(){
     const wasRunning=box.dataset.running==='true';box.dataset.running=String(status.running);
     const open=new Set([...box.querySelectorAll('details[open]')].map(x=>x.dataset.job));
     box.replaceChildren(el('p',status.running?'处理中，请勿重复启动。':'当前空闲','muted'));
-    for(const job of status.jobs){const card=el('details');card.dataset.job=job.id;card.open=open.has(job.id);card.append(el('summary',`${new Date(job.created*1000).toLocaleString()} · ${job.status} · ${job.stage}`),el('pre',JSON.stringify({options:job.options,steps:job.detail},null,2)));box.append(card);}
+    const stageNames={queued:'排队中',ingest:'增量入库',enhance:'原页与图片增强',extract:'知识抽取',review:'自动复核',questions:'生成题目',done:'完成',restart:'服务中断'};
+    const jobStatuses={running:'运行中',completed:'已完成',blocked:'已阻塞',error:'失败',skipped:'已跳过'};
+    for(const job of status.jobs){
+      const card=el('details');card.dataset.job=job.id;card.open=open.has(job.id);
+      card.append(el('summary',`${new Date(job.created*1000).toLocaleString()} · ${jobStatuses[job.status] || job.status} (${job.status}) · ${stageNames[job.stage] || job.stage}`));
+      const optSummary=`自动出题：${job.options?.generate_questions?'开启':'关闭'} · 自动审题：${job.options?.review_questions?'开启':'关闭'}`;
+      card.append(el('p',optSummary,'muted'));
+      const steps=el('div',undefined,'step-list');
+      for(const step of Array.isArray(job.detail)?job.detail:[]){
+        const row=el('div',undefined,'step-row');
+        row.append(el('strong',stageNames[step.stage] || step.stage || '步骤'),el('span',jobStatuses[step.status] || step.status || '','badge'));
+        if(step.message)row.append(el('span',step.message,'muted'));
+        steps.append(row);
+      }
+      card.append(steps);
+      const raw=el('details');raw.append(el('summary','查看原始步骤数据'),el('pre',JSON.stringify({options:job.options,steps:job.detail},null,2)));card.append(raw);
+      box.append(card);
+    }
     if(status.reviews.length){const log=el('details');log.append(el('summary',`自动审核记录 · ${status.reviews.length} 条（模型复核，非人工保证）`));for(const r of status.reviews)log.append(el('p',`${r.kind} · ${r.ident.slice(0,8)} · ${r.outcome}`),el('pre',r.verdict));box.append(log);}
     const completed=status.jobs.find(j=>j.status!=='running');
     if(!status.running&&completed&&(wasRunning||box.dataset.completedJob!==completed.id)){box.dataset.completedJob=completed.id;await adminQueueRefresh?.();}
